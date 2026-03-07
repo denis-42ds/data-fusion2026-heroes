@@ -16,6 +16,15 @@ optimisation challenge.
 | Visit cost | 100 move-points |
 | Hero hire cost | 2 500 gold (sequential hire rule) |
 
+### Problem Landscape: 700 Objects (Water Wheels)
+
+The map shows the spatial distribution of all 700 objects.
+Each dot represents a water wheel, colored by the day it opens (1-7, from yellow to dark purple).
+The castle (depot) is marked with a red star.
+This visualization highlights the geographical spread and temporal constraints that any solution must address.
+
+![objects_map.png](solutions/objects_map.png)
+
 **Objective — VRPTW Score:**
 
 ```
@@ -127,6 +136,16 @@ Greedily eliminate the highest-id hero:
   - the destination route's total reward does not decrease (`Δ ≥ 0`).
 - The hero is eliminated only if **all** its objects are absorbed **and** the overall VRPTW score does not decrease.
 
+
+### Visualized Solution: 24 Heroes, 700 Objects
+
+The optimal solution uses 24 heroes.
+Each hero's route is shown in a distinct color, with the castle as the central hub.
+The routes demonstrate efficient spatial clustering, minimizing travel distances while respecting each object's specific opening day.
+The map is plotted using MDS (Multidimensional Scaling) to preserve relative distances between objects.
+
+![hero_routes.png](solutions/hero_routes.png)
+
 ### Results
 
 | Phase | Score | Heroes | On-time objects |
@@ -134,6 +153,19 @@ Greedily eliminate the highest-id hero:
 | After greedy | 275 000 | 30 | 700 / 700 |
 | After or-opt | 277 500 | 29 | 700 / 700 |
 | After compression | **282 000** | **24** | 700 / 700 |
+
+
+### Score Breakdown and Hero Efficiency
+
+The bar chart breaks down the total score into contributions from each hero.
+Heroes with lower IDs contribute the most, as expected.
+The table below (scores per phase) shows the progression:
+the Greedy phase collects all rewards,
+the Or-opt phase slightly improves the score by rearranging objects,
+and the final Compression phase significantly boosts the score by reducing the number of heroes from 29 to 24,
+saving hero costs without sacrificing any object rewards.
+
+![score_breakdown.png](solutions/score_breakdown.png)
 
 ---
 
@@ -190,3 +222,18 @@ Global constants: `VISIT_COST = 100`, `HERO_COST = 2 500`.
 | Last-move rule | If 1–99 MP remain and object is reachable, visit succeeds with 0 MP left |
 | Day rollover | Unused MP are lost; each day replenishes the full `move_points` amount |
 | Tavern rule | Heroes must be hired in order 1, 2, 3, … Cost = `max_hero_id × HERO_COST` |
+
+### Operational Constraints and Resource Usage
+
+The number of objects visited per day steadily increases throughout the week.
+This is because objects with later opening days (e.g., day 5, 6, 7)
+can only be visited on or after their opening day, concentrating visits in the second half of the week.
+
+![daily_collection.png](solutions/daily_collection.png)
+
+A heatmap of remaining move points at the end of each day for all heroes.
+Darker colors indicate fewer move points left, signifying efficient route packing.
+The bright areas (high remaining MP) show days and heroes where the schedule is less constrained.
+The black bars mark days when a hero had no moves left.
+
+![mp_heatmap.png](solutions/mp_heatmap.png)
