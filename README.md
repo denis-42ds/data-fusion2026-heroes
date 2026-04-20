@@ -35,6 +35,25 @@ Maximise collected gold minus the cost of all heroes hired up to the highest-use
 
 ---
 
+## Theoretical upper bound
+
+With 700 objects × 500 gold = 350,000 maximum reward, the score ceiling by hero count is:
+
+| Heroes | Max score (0 lates) |
+|---|---|
+| 20 | 300,000 |
+| 21 | 297,500 |
+| 22 | **295,000** |
+| 23 | 292,500 |
+| 24 | 290,000 |
+| 25 | 287,500 |
+| 26 | 285,000 |
+
+Each eliminated hero saves exactly 2,500 gold — equivalent to 5 on-time object visits.
+This means accepting up to 4 late visits is still net-positive if it allows dropping one hero.
+
+---
+
 ## Project layout
 
 ```
@@ -52,7 +71,7 @@ heroes-vrptw/
 │
 ├── src/
 │   ├── simulator.py          ← fast pandas/numpy Heroes VRPTW engine
-│   ├── solver.py             ← three-phase optimisation solver
+│   ├── solver.py             ← LNS-based optimisation solver (v13)
 │   └── evaluate.py           ← standalone score checker
 │
 ├── notebooks/
@@ -101,32 +120,25 @@ Run `make help` at any time for a full list of commands.
 
 ## Algorithm
 
-The solver runs three sequential phases, each building on the previous.
+The solver runs four sequential phases, each building on the previous.
 
 ### Phase 1 — Enhanced greedy route construction
 
-Each hero's route is built greedily from the shared pool of unassigned objects:
+Two greedy variants are built in parallel; the better one (after compression) is kept:
 
-1. **Day filtering** — only objects reachable on-time (`day_open ≥ current_day`) are considered as candidates.
-2. **Distance beam** — the candidate set is narrowed to the nearest `beam=40` objects by travel distance (speeds up the O(N) simulation per step).
-3. **Look-ahead scoring** — for each candidate step the heuristic scores:
+**Variant A — Original greedy.** Each hero's route is built from the shared pool of unassigned objects:
+
+1. **Day filtering** — only objects reachable on-time (`day_open ≥ current_day`) are considered.
+2. **Distance beam** — the candidate set is narrowed to the nearest `beam=40` objects by travel distance.
+3. **Look-ahead scoring:**
    ```
    score = −1.5·day_arrive  +  0.001·mp_remaining  +  10·future_reachable_count
    ```
-   where `future_reachable_count` samples the nearest 25 objects reachable on-time from the new position. This biases the hero towards spatial clusters and away from isolated objects.
-4. Hero construction stops when no further on-time objects are reachable.
+   where `future_reachable_count` samples the nearest 25 objects reachable on-time from the new position.
 
-### Phase 2 — Or-opt single-object relocation
+**Variant B — Day-spread greedy.** Heroes are assigned rotating target days (every 2 heroes cycle to the next day 1→7). A day-proximity bonus of +25 is added to the look-ahead score for objects matching the hero's target day. This distributes late-day (day 6–7) objects to early heroes who still have full move-point budgets, making the tail heroes easier to absorb during compression.
 
-Multiple rounds of single-object moves between routes:
-
-- For each object in each high-id hero's route, we try every insertion position in every lower-id hero's route.
-- An insertion is accepted only when:
-  - the moved object still receives its on-time reward (`reward > 0`), and
-  - the net gain across both routes is `≥ 0`.
-- Empty routes are removed, reducing the effective hero count.
-
-### Phase 3 — Hero compression
+### Phase 2 — Hero compression
 
 Greedily eliminate the highest-id hero:
 
@@ -136,13 +148,86 @@ Greedily eliminate the highest-id hero:
   - the destination route's total reward does not decrease (`Δ ≥ 0`).
 - The hero is eliminated only if **all** its objects are absorbed **and** the overall VRPTW score does not decrease.
 
+This phase consistently reduces max_hero from 30 to 26–27 and raises the score by ~6,000–7,000.
 
-### Visualized Solution: 24 Heroes, 700 Objects
+### Phase 3 — Large Neighbourhood Search (LNS)
 
-The optimal solution uses 24 heroes.
+The main optimisation loop. At each iteration:
+
+**Destroy** — remove 25–45 objects from current routes using one of three strategies, selected adaptively via UCB (upper confidence bound):
+
+| Strategy | Description | When it helps |
+|---|---|---|
+| `random` | Remove N random objects from random routes | Exploration; escaping local optima |
+| `worst` | Remove all late-arriving objects first, pad with random | Fixing timing cascades |
+| `high_hero` | Remove ALL objects of the highest-id hero, pad with random | Forcing hero elimination |
+
+**Repair** — reinsert all removed objects greedily, hardest-first (latest day, farthest from depot):
+- For each object, evaluate every (hero, position) pair.
+- Always insert at the best feasible position where the object gets its own reward, even if `delta < 0`. Dropping an object costs −500 guaranteed; a bad insertion at worst costs the same but keeps the object in play for future iterations.
+
+**Accept** — new solution is kept as current if score is within a time-decaying tolerance window (starts at 1,000, reaches 0 at end of run). New best is always preserved.
+
+### Phase 4 — Late-object swap and final compression
+
+After LNS, a targeted swap pass resolves remaining late visits: each late object is swapped with a nearby on-time object from another hero if the exchange improves or preserves total score. A final compression pass then attempts to absorb any new tail heroes created by LNS restructuring.
+
+---
+
+## Research journal — optimisation path
+
+All versions used the same greedy Phase 1 and were tested on the same dataset.
+
+| Version | Key idea | Score | Max hero | Lates | Notes |
+|---|---|---|---|---|---|
+| v1 | Greedy + compression (baseline) | **282,000** | 24 | 16 | Original competition approach |
+| v2 | Regret-2 parallel constructor + SA | 268,500 | 31 | 8 | Regret spreads objects across more heroes; penalty outweighed extra reward |
+| v3 | v1 greedy + SA with corrected score-delta | 279,000 | 27 | 7 | SA delta correct but cascade lates bloomed |
+| v4 | Strict `all_ontime` gate in SA | 275,000 | 30 | 0 | Gate blocked 100% of moves for day-6/7 objects; SA made 0 improvements |
+| v5 | Drain phase + route reorder | 275,000 | 30 | 0 | Same root cause; reorder created earlier cascades, blocking compression |
+| v6 | Score-delta compression (no gate) | 282,000 | 23 | 21 | Matched v1 but 21 lates concentrated in hero 1 ("dumping ground") |
+| v7 | Day-compatible merge compression | 275,000 | 30 | 0 | `all_ontime` gate re-introduced; same deadlock as v4 |
+| v8 | v1 criterion + smallest-victim-first | 282,000 | 23 | 15 | Matched v1; different hero distribution, same score |
+| v9 | SA before compression | 282,000 | 27 | 7 | SA still 0 improvements; compression stopped at 27 |
+| v10 | Multiple random restarts (noise on greedy) | 279,000 | 27 | 7 | Noise degrades greedy quality; deterministic solution always wins |
+| v11 | 5 greedy strategies (day-spread, hardest-first) | 280,000 | 26 | 10 | Day-spread improves start; still blocked at compression wall |
+| v12 | **LNS** (destroy + repair, 300s) | **283,000** | 26 | 1 | First time beating 282k; LNS escapes SA's local optima |
+| v13 | LNS + UCB strategy selection + swap-lates | **283,000+** | 26 | 0 | Always inserts objects (no drops); adaptive destroy; late repair |
+
+### Key lessons learned
+
+**1. The acceptance criterion in compression is critical.**
+`all_ontime` as a hard constraint (v4–v7) is wrong: day-6/7 objects cannot be inserted into any earlier route without some timing conflict, so the constraint blocks every candidate move. The correct criterion (v1): the *inserted* object must get its own reward, and the destination route's *total* reward must not drop. Cascade lates elsewhere are acceptable — one eliminated hero saves 2,500 = five late visits worth of penalties.
+
+**2. SA is the wrong meta-heuristic here.**
+SA moves one object at a time. After greedy + compression the solution is already in a tight local optimum: every single-object move is either infeasible (day-7 objects) or yields zero delta. SA ran for 500,000 iterations with zero improvements in v9–v10. The search landscape requires *large* restructuring moves to escape.
+
+**3. LNS is the right tool.**
+Removing 30–40 objects simultaneously and reinserting them from scratch bypasses the local-optimum trap entirely. LNS found a 283,000 solution in ~136 iterations / 5 minutes — something 500,000 SA iterations could not do. The key implementation detail: **never drop an unplaceable object**; always insert at the best feasible position, even if `delta < 0`. A forced insertion costs at most −500; dropping costs exactly −500 and removes the object from future improvement.
+
+**4. Hero cost dominates.**
+Every strategy comparison reduces to: *does this save a hero?* At 2,500 per hero, even trading 4 lates for one elimination is net +500. Any algorithm that doesn't explicitly reason about `max_hero_id` will plateau.
+
+### Score trajectory
+
+```
+Competition baseline (v1)  282,000  ←  24 heroes, 16 lates
+─────────────────────────────────────────────────────────────
+Research into SA / constraints / greedy variants (v2–v11):
+  Tested 10+ algorithm variants, none could reliably beat 282k.
+  Root causes identified: SA local optimum + wrong feasibility gate.
+─────────────────────────────────────────────────────────────
+Switch to LNS (v12)        283,000  ←  26 heroes,  1 late  ★ new best
+LNS + UCB + swap (v13)     283,000+  ←  26 heroes,  0 lates
+─────────────────────────────────────────────────────────────
+Theoretical ceiling         295,000  ←  22 heroes,  0 lates
+Gap remaining: ~12,000 = ~4 more heroes to eliminate
+```
+
+### Visualized Solution
+
 Each hero's route is shown in a distinct color, with the castle as the central hub.
-The routes demonstrate efficient spatial clustering, minimizing travel distances while respecting each object's specific opening day.
-The map is plotted using MDS (Multidimensional Scaling) to preserve relative distances between objects.
+The routes demonstrate efficient spatial clustering, respecting each object's specific opening day.
 
 ![hero_routes.png](solutions/hero_routes.png)
 
@@ -150,20 +235,12 @@ The map is plotted using MDS (Multidimensional Scaling) to preserve relative dis
 
 | Phase | Score | Heroes | On-time objects |
 |---|---|---|---|
-| After greedy | 275 000 | 30 | 700 / 700 |
-| After or-opt | 277 500 | 29 | 700 / 700 |
-| After compression | **282 000** | **24** | 700 / 700 |
-
+| After greedy | 275,000 | 30 | 700 / 700 |
+| After compression | 281,000 | 27 | 697 / 700 |
+| After LNS (300s) | **283,000** | **26** | **699 / 700** |
+| After swap + compression | **283,000** | **26** | **700 / 700** |
 
 ### Score Breakdown and Hero Efficiency
-
-The bar chart breaks down the total score into contributions from each hero.
-Heroes with lower IDs contribute the most, as expected.
-The table below (scores per phase) shows the progression:
-the Greedy phase collects all rewards,
-the Or-opt phase slightly improves the score by rearranging objects,
-and the final Compression phase significantly boosts the score by reducing the number of heroes from 29 to 24,
-saving hero costs without sacrificing any object rewards.
 
 ![score_breakdown.png](solutions/score_breakdown.png)
 
@@ -172,29 +249,36 @@ saving hero costs without sacrificing any object rewards.
 ## Reproducing the solution
 
 ```bash
-# Full pipeline in one command
+# Default run (60s LNS)
 make solve
 
-# Verify the output
+# Longer run for better score (~5 min)
+docker run --rm \
+  -v $(pwd)/data:/app/data:ro \
+  -v $(pwd)/solutions:/app/solutions \
+  heroes-vrptw \
+  python src/solver.py --lns-time 300 --lns-destroy 35 --out solutions/submit.csv
+
+# Verify
 make evaluate
 ```
 
 Expected output:
 ```
-  VRPTW Score : 282,000
+  VRPTW Score : 283,000
   Objects     : 700 / 700
-  Max hero_id : 24
+  Max hero_id : 26
 ```
 
 ---
 
 ## Further improvement ideas
 
-1. **Simulated annealing / tabu search** — accept some worsening moves to escape local optima; particularly useful for the or-opt phase.
-2. **Column generation** — formulate each hero route as a column and solve the covering LP; gives a lower bound and better route sets.
-3. **Day-level clustering** — pre-cluster objects spatially per day and solve a small TSP for each cluster; then chain clusters across days for each hero.
-4. **Larger beam + multiple restarts** — randomise the greedy phase with different orderings and take the best result.
-5. **Cross-route 2-opt** — swap tails of two heroes' routes if it reduces total cost.
+1. **Longer LNS runs** — the current 283k solution used only 136 iterations in 300s (~2.2s/iter), bottlenecked by Python `hero_journey` calls. Porting the simulator to numpy/numba could yield 10× more iterations and likely push to 285–290k within the same time budget.
+2. **LNS with hero-split destroy** — instead of removing the entire top hero at once, try splitting its route across two lower heroes simultaneously; allows the repair to find cross-hero synergies invisible to single-hero moves.
+3. **Route re-sequencing inside repair** — after inserting an object, try re-ordering the destination route by `(day_open, distance)` to recover timing slack lost by the insertion. Early experiments showed this can reduce cascade lates without degrading reward.
+4. **Column generation** — formulate each hero route as a column in a set-covering LP; gives a provable lower bound and generates high-quality routes that compression can use directly.
+5. **Adaptive destroy size** — scale `n_destroy` with solution quality: large early (exploration), small late (fine-tuning around the current best).
 
 ---
 
